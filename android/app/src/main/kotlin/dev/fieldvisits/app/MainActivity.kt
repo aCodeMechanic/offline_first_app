@@ -1,4 +1,4 @@
-package com.example.offline_first_app
+package dev.fieldvisits.app
 
 import io.flutter.embedding.android.FlutterActivity
 
