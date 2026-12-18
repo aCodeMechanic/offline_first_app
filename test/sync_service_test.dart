@@ -14,11 +14,11 @@ class GatedApi implements SyncApi {
   int maxActive = 0;
   final gate = Completer<void>();
   @override
-  Future<void> upsert(Visit visit) async {
+  Future<void> upsert(Visit visit, {required Duration timeout}) async {
     calls++;
     active++;
     maxActive = active > maxActive ? active : maxActive;
-    await gate.future;
+    await gate.future.timeout(timeout);
     active--;
   }
 }
@@ -146,5 +146,43 @@ void main() {
       30,
       30,
     ]);
+  });
+
+  test(
+    'worker restart respects persisted delay and clears error after ack',
+    () async {
+      final api = FakeSyncApi(latency: Duration.zero);
+      await repo.insert(visit('restart', now));
+      final first = SyncService(repo, api, clock: () => now);
+      await first.sync();
+      first.dispose();
+      final stored = Visit.fromMap(repo.rows.values.single.toMap());
+      final reopened = MemoryRepo();
+      await reopened.insert(stored);
+      api.online = true;
+      final second = SyncService(reopened, api, clock: () => now);
+      addTearDown(second.dispose);
+      await second.sync();
+      expect(api.calls, 1);
+      now = stored.nextAttemptAt!;
+      await second.sync();
+      final result = reopened.rows.values.single;
+      expect(result.status, SyncStatus.synced);
+      expect(result.lastError, isNull);
+      expect(result.nextAttemptAt, isNull);
+    },
+  );
+
+  test('timed-out stub cannot write after its deadline', () async {
+    final api = FakeSyncApi(
+      online: true,
+      latency: const Duration(milliseconds: 30),
+    );
+    await expectLater(
+      api.upsert(visit('late', now), timeout: const Duration(milliseconds: 5)),
+      throwsA(isA<TimeoutException>()),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(api.server, isEmpty);
   });
 }

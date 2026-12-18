@@ -9,7 +9,7 @@ class SyncException implements Exception {
 
 /// Remote endpoint contract: idempotent upsert keyed by visit id.
 abstract class SyncApi {
-  Future<void> upsert(Visit visit);
+  Future<void> upsert(Visit visit, {required Duration timeout});
 }
 
 /// Local stub standing in for a server. This is simulated sync, not a real
@@ -32,9 +32,13 @@ class FakeSyncApi implements SyncApi {
   int calls = 0;
 
   @override
-  Future<void> upsert(Visit visit) async {
+  Future<void> upsert(Visit visit, {required Duration timeout}) async {
     calls++;
-    if (latency > Duration.zero) await Future<void>.delayed(latency);
+    // Bound the wait before any side effect. Timing out the entire upsert
+    // would leave a delayed write running after the worker retries.
+    if (latency > Duration.zero) {
+      await Future<void>.delayed(latency).timeout(timeout);
+    }
     if (!online) throw SyncException('Endpoint unreachable (stub offline)');
     server[visit.id] = visit.toMap(); // upsert: same id never duplicates
     if (dropAck) throw SyncException('Acknowledgement lost');

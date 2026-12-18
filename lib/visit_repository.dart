@@ -9,15 +9,23 @@ abstract class VisitRepository {
   Future<void> insert(Visit visit);
   Future<void> update(Visit visit);
   Future<List<Visit>> visitsBetween(DateTime start, DateTime end);
-  Future<List<Visit>> unsynced();
+  Future<List<Visit>> unsynced({
+    String? afterId,
+    DateTime? dueBy,
+    int limit = 25,
+  });
+  Future<DateTime?> nextDue();
+  Future<int> waitingBefore(DateTime start);
 }
 
 class SqliteVisitRepository implements VisitRepository {
   SqliteVisitRepository._(this._db);
   final Database _db;
 
-  static Future<SqliteVisitRepository> open() async {
-    final path = p.join(await getDatabasesPath(), 'visits.db');
+  static Future<SqliteVisitRepository> open({
+    String fileName = "visits.db",
+  }) async {
+    final path = p.join(await getDatabasesPath(), fileName);
     final db = await openDatabase(
       path,
       version: 1,
@@ -65,14 +73,57 @@ class SqliteVisitRepository implements VisitRepository {
     return rows.map(Visit.fromMap).toList();
   }
 
+  Future<void> close() => _db.close();
+
   @override
-  Future<List<Visit>> unsynced() async {
+  Future<List<Visit>> unsynced({
+    String? afterId,
+    DateTime? dueBy,
+    int limit = 25,
+  }) async {
+    // A stable cursor avoids skipping rows as successful uploads leave the queue.
     final rows = await _db.query(
       'visits',
-      where: 'status != ?',
-      whereArgs: [SyncStatus.synced.name],
-      orderBy: 'created_at ASC',
+      where: [
+        'status != ?',
+        if (afterId != null) 'id > ?',
+        if (dueBy != null) '(next_attempt_at IS NULL OR next_attempt_at <= ?)',
+      ].join(' AND '),
+      whereArgs: [
+        SyncStatus.synced.name,
+        ?afterId,
+        ?dueBy?.millisecondsSinceEpoch,
+      ],
+      orderBy: 'id',
+      limit: limit,
     );
     return rows.map(Visit.fromMap).toList();
   }
+
+  @override
+  Future<DateTime?> nextDue() async {
+    final result = await _db.rawQuery(
+      'SELECT MIN(COALESCE(next_attempt_at,0)) FROM visits WHERE status != ?',
+      [SyncStatus.synced.name],
+    );
+    final value = Sqflite.firstIntValue(result);
+    return value == null ? null : DateTime.fromMillisecondsSinceEpoch(value);
+  }
+
+  @override
+  Future<int> waitingBefore(DateTime start) async =>
+      Sqflite.firstIntValue(
+        await _db.rawQuery(
+          'SELECT COUNT(*) FROM visits WHERE status != ? AND created_at < ?',
+          [SyncStatus.synced.name, start.millisecondsSinceEpoch],
+        ),
+      ) ??
+      0;
+}
+
+extension LocalVisits on VisitRepository {
+  Future<List<Visit>> visitsOn(DateTime date) => visitsBetween(
+    DateTime(date.year, date.month, date.day),
+    DateTime(date.year, date.month, date.day + 1),
+  );
 }

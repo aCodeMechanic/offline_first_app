@@ -68,6 +68,7 @@ class Visit {
   }
 
   Visit copyWith({
+    String? photoPath,
     SyncStatus? status,
     int? attempts,
     DateTime? nextAttemptAt,
@@ -78,11 +79,13 @@ class Visit {
     outcome: outcome,
     note: note,
     createdAt: createdAt,
-    photoPath: photoPath,
+    photoPath: photoPath ?? this.photoPath,
     status: status ?? this.status,
     attempts: attempts ?? this.attempts,
-    nextAttemptAt: nextAttemptAt ?? this.nextAttemptAt,
-    lastError: lastError ?? this.lastError,
+    nextAttemptAt: status == SyncStatus.synced
+        ? null
+        : nextAttemptAt ?? this.nextAttemptAt,
+    lastError: status == SyncStatus.synced ? null : lastError ?? this.lastError,
   );
 }
 

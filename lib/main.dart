@@ -1,27 +1,94 @@
 import 'package:flutter/material.dart';
 
-import 'screens.dart';
+import 'app_theme.dart';
+import 'visit_photos.dart';
+import 'today_visits_screen.dart';
 import 'sync_api.dart';
 import 'sync_service.dart';
 import 'visit_repository.dart';
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  final repo = await SqliteVisitRepository.open();
-  // The stub starts offline so the pending/failed path is visible on launch.
-  final api = FakeSyncApi();
-  final sync = SyncService(repo, api);
-  runApp(FieldVisitApp(repo: repo, api: api, sync: sync));
+  runApp(Startup(open: SqliteVisitRepository.open, recover: recoverPhoto));
+}
+
+class Startup extends StatefulWidget {
+  const Startup({super.key, required this.open, this.recover});
+  final Future<String?> Function()? recover;
+  final Future<VisitRepository> Function() open;
+  @override
+  State<Startup> createState() => _StartupState();
+}
+
+class _StartupState extends State<Startup> {
+  FieldVisitApp? _app;
+  bool _failed = false;
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  Future<void> _start() async {
+    if (_failed) setState(() => _failed = false);
+    try {
+      final repo = await widget.open();
+      final photo = await widget.recover?.call();
+      final api = FakeSyncApi();
+      if (!mounted) return;
+      setState(
+        () => _app = FieldVisitApp(
+          recoveredPhoto: photo,
+          repo: repo,
+          api: api,
+          sync: SyncService(repo, api),
+        ),
+      );
+    } catch (error) {
+      debugPrint('Opening local storage failed: ${error.runtimeType}');
+      if (mounted) setState(() => _failed = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _app ??
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: fieldTheme(Brightness.light),
+        darkTheme: fieldTheme(Brightness.dark),
+        home: Scaffold(
+          body: Center(
+            child: _failed
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        'Could not open local visits. Check device storage.',
+                        textAlign: TextAlign.center,
+                      ),
+                      FilledButton(
+                        onPressed: _start,
+                        child: const Text('Try again'),
+                      ),
+                    ],
+                  )
+                : const CircularProgressIndicator(),
+          ),
+        ),
+      );
 }
 
 class FieldVisitApp extends StatefulWidget {
   const FieldVisitApp({
     super.key,
+    this.recoveredPhoto,
     required this.repo,
     required this.api,
     required this.sync,
   });
 
+  final String? recoveredPhoto;
   final VisitRepository repo;
   final FakeSyncApi api;
   final SyncService sync;
@@ -31,19 +98,8 @@ class FieldVisitApp extends StatefulWidget {
 }
 
 class _FieldVisitAppState extends State<FieldVisitApp> {
-  late final AppLifecycleListener _lifecycle;
-
-  @override
-  void initState() {
-    super.initState();
-    // Recover pending work on startup and whenever the app resumes.
-    widget.sync.sync();
-    _lifecycle = AppLifecycleListener(onResume: widget.sync.sync);
-  }
-
   @override
   void dispose() {
-    _lifecycle.dispose();
     widget.sync.dispose();
     super.dispose();
   }
@@ -52,8 +108,15 @@ class _FieldVisitAppState extends State<FieldVisitApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Field Visits',
-      theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
-      home: TodayScreen(repo: widget.repo, api: widget.api, sync: widget.sync),
+      debugShowCheckedModeBanner: false,
+      theme: fieldTheme(Brightness.light),
+      darkTheme: fieldTheme(Brightness.dark),
+      home: TodayScreen(
+        recoveredPhoto: widget.recoveredPhoto,
+        repo: widget.repo,
+        api: widget.api,
+        sync: widget.sync,
+      ),
     );
   }
 }

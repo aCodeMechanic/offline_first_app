@@ -3,9 +3,13 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import 'package:sqflite/sqflite.dart';
+
 import 'sync_api.dart';
 import 'visit.dart';
 import 'visit_repository.dart';
+
+enum SyncIssue { storage, unexpected }
 
 /// Single foreground sync worker with capped exponential backoff
 /// (2, 4, 8, 16, 30, 30... seconds). Retry metadata is persisted, so pending
@@ -46,12 +50,43 @@ class SyncService extends ChangeNotifier {
       return _running!;
     }
     _timer?.cancel();
-    final run = _loop(force).whenComplete(() {
+    final run = _run(force).whenComplete(() {
       _running = null;
-      _scheduleNext();
+      if (_rerun && !_disposed) {
+        final forced = _rerunForce;
+        _rerunForce = false;
+        sync(force: forced);
+      }
     });
     _running = run;
     return run;
+  }
+
+  SyncIssue? issue;
+  Visit? lastUpdate;
+  int revision = 0;
+
+  Future<void> _run(bool force) async {
+    if (issue != null) {
+      issue = null;
+      _notify();
+    }
+    try {
+      await _loop(force);
+      if (!_disposed) await _scheduleNext();
+    } on DatabaseException catch (error) {
+      if (_disposed) return;
+      debugPrint('Sync database failure: ${error.runtimeType}');
+      issue = SyncIssue.storage;
+      _timer = Timer(const Duration(seconds: 5), sync);
+      _notify();
+    } catch (error, stack) {
+      if (_disposed) return;
+      // Avoid an automatic retry loop for programming errors.
+      issue = SyncIssue.unexpected;
+      debugPrint('Unexpected sync failure: ${error.runtimeType}\n$stack');
+      _notify();
+    }
   }
 
   Future<void> _loop(bool force) async {
@@ -65,43 +100,59 @@ class SyncService extends ChangeNotifier {
   }
 
   Future<void> _pass(bool force) async {
-    final now = _clock();
-    final due = (await _repo.unsynced()).where(
-      (v) => force || v.nextAttemptAt == null || !v.nextAttemptAt!.isAfter(now),
-    );
-    for (final visit in due) {
-      if (_disposed) return;
-      inFlight.add(visit.id);
-      _notify();
-      try {
-        await _api.upsert(visit).timeout(timeout);
-        await _repo.update(visit.copyWith(status: SyncStatus.synced));
-      } catch (e) {
-        final attempts = visit.attempts + 1;
-        await _repo.update(
-          visit.copyWith(
-            status: SyncStatus.failed,
-            attempts: attempts,
-            nextAttemptAt: _clock().add(backoff(attempts)),
-            lastError: e is TimeoutException ? 'Timed out' : e.toString(),
-          ),
-        );
-      } finally {
-        inFlight.remove(visit.id);
+    final cutoff = force ? null : _clock();
+    String? cursor;
+    const pageSize = 25;
+    while (!_disposed) {
+      final page = await _repo.unsynced(
+        afterId: cursor,
+        dueBy: cutoff,
+        limit: pageSize,
+      );
+      for (final visit in page) {
+        if (_disposed) return;
+        inFlight.add(visit.id);
         _notify();
+        try {
+          final result = await _send(visit);
+          await _repo.update(result);
+          lastUpdate = result;
+          revision++;
+        } finally {
+          inFlight.remove(visit.id);
+          _notify();
+        }
       }
+      if (page.length < pageSize) return;
+      cursor = page.last.id;
     }
   }
 
+  Future<Visit> _send(Visit visit) async {
+    try {
+      await _api.upsert(visit, timeout: timeout);
+      return visit.copyWith(status: SyncStatus.synced);
+    } on TimeoutException {
+      return _failed(visit, 'Timed out');
+    } on SyncException catch (e) {
+      return _failed(visit, e.message);
+    }
+  }
+
+  Visit _failed(Visit visit, String reason) {
+    final attempts = visit.attempts + 1;
+    return visit.copyWith(
+      status: SyncStatus.failed,
+      attempts: attempts,
+      nextAttemptAt: _clock().add(backoff(attempts)),
+      lastError: reason,
+    );
+  }
+
   Future<void> _scheduleNext() async {
-    if (_disposed) return;
-    final pending = await _repo.unsynced();
-    if (pending.isEmpty || _disposed || _running != null) return;
-    final now = _clock();
-    final next = pending
-        .map((v) => v.nextAttemptAt ?? now)
-        .reduce((a, b) => a.isBefore(b) ? a : b);
-    var delay = next.difference(now);
+    final next = await _repo.nextDue();
+    if (next == null || _disposed || _rerun) return;
+    var delay = next.difference(_clock());
     if (delay < const Duration(seconds: 1)) delay = const Duration(seconds: 1);
     _timer?.cancel();
     _timer = Timer(delay, sync);
@@ -112,7 +163,11 @@ class SyncService extends ChangeNotifier {
   }
 
   /// Lets screens reload after a local write.
-  void changed() => _notify();
+  void changed() {
+    lastUpdate = null;
+    revision++;
+    _notify();
+  }
 
   @override
   void dispose() {
