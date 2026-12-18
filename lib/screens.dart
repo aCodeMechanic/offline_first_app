@@ -290,6 +290,8 @@ class _LogVisitScreenState extends State<LogVisitScreen> {
       appBar: AppBar(title: const Text('Log visit')),
       body: Form(
         key: _formKey,
+        // Clears an error as soon as the field is corrected.
+        autovalidateMode: AutovalidateMode.onUserInteraction,
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
